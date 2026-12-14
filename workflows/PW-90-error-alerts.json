@@ -1,0 +1,71 @@
+{
+  "name": "PW-90 Error alerts",
+  "nodes": [
+    {
+      "id": "pw90-trigger",
+      "name": "A workflow failed",
+      "notes": "Runs when a PW workflow that names this as its error workflow fails. Only for automatic runs, not for Execute clicks.",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [0, 0],
+      "parameters": {}
+    },
+    {
+      "id": "pw90-record",
+      "name": "Record error",
+      "notes": "PW Postgres. Counts the failed attempt on the invoice it was working on, or logs it. Says whether to alert.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "position": [224, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "options": {
+          "queryReplacement": "={{ [ $json.workflow && $json.workflow.name ? $json.workflow.name : '?', $json.execution ? ($json.execution.lastNodeExecuted || '?') : 'trigger', String(($json.execution && $json.execution.error && $json.execution.error.message) || ($json.trigger && $json.trigger.error && $json.trigger.error.message) || 'unknown error').slice(0, 400), $json.execution && $json.execution.id ? String($json.execution.id) : '' ] }}"
+        },
+        "query": "select pw.record_error($1, $2, $3, $4) as r,\n       (select value #>> '{}' from pw.settings where key = 'alert_to') as alert_to;"
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw90-build",
+      "name": "Alert needed?",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [448, 0],
+      "parameters": {
+        "jsCode": "// Alert only when an invoice has stopped for good, or for an error not tied to an invoice\n// (at most once an hour per workflow and step). Retries that may still succeed stay quiet.\nconst row = $input.first().json;\nlet r = row.r;\nif (typeof r === 'string') r = JSON.parse(r);\nif (!r || !r.alert) return [];\nconst src = $('A workflow failed').first().json;\nconst wf = (src.workflow && src.workflow.name) || '?';\nconst url = src.execution && src.execution.url ? src.execution.url : '';\nconst lines = r.invoice_id\n  ? ['Invoice ' + (r.label || r.invoice_number || r.invoice_id) + ' has stopped after ' + r.attempts + ' attempts.',\n     'Step: ' + (r.stage === 'read' ? 'checking' : 'reading') + '. Last error: ' + r.message,\n     '', 'Open it on the review page and choose Try again once the cause is fixed, or Reject.']\n  : ['The workflow ' + wf + ' failed.', 'Error: ' + r.message,\n     '', 'No invoice was in progress. If this keeps happening, invoices may not be arriving or leaving.',\n     'You get this alert at most once an hour for the same step.'];\nif (url) lines.push('', 'n8n execution: ' + url);\nreturn [{ json: { to: row.alert_to, subject: 'Invoice Checker alert: ' + (r.invoice_id ? 'invoice ' + (r.invoice_number || 'not yet read') + ' stopped' : wf + ' failed'), body: lines.join('\\n') } }];"
+      }
+    },
+    {
+      "id": "pw90-send",
+      "name": "Send alert",
+      "notes": "Goes to the alert_to setting.",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "position": [672, 0],
+      "parameters": {
+        "emailFormat": "text",
+        "fromEmail": "you@example.com",
+        "options": { "appendAttribution": false },
+        "subject": "={{ $json.subject }}",
+        "text": "={{ $json.body }}",
+        "toEmail": "={{ $json.to }}"
+      },
+      "credentials": { "smtp": { "name": "SMTP account" } }
+    }
+  ],
+  "connections": {
+    "A workflow failed": { "main": [[{ "node": "Record error", "type": "main", "index": 0 }]] },
+    "Record error": { "main": [[{ "node": "Alert needed?", "type": "main", "index": 0 }]] },
+    "Alert needed?": { "main": [[{ "node": "Send alert", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "saveManualExecutions": true },
+  "pinData": {},
+  "tags": []
+}

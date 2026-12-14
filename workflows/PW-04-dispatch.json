@@ -1,0 +1,195 @@
+{
+  "name": "PW-04 Dispatch",
+  "nodes": [
+    {
+      "id": "pw04-sched",
+      "name": "Every minute",
+      "notes": "Only runs once the workflow is activated.",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 1 }] } }
+    },
+    {
+      "id": "pw04-manual",
+      "name": "Run by hand",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 240],
+      "parameters": {}
+    },
+    {
+      "id": "pw04-claimexp",
+      "name": "Claim exports",
+      "notes": "PW Postgres. Clean (when auto-export is on) and reviewed invoices, never duplicates, at most 10, each locked.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "position": [240, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select id as invoice_id from pw.claim_exports() as id;",
+        "options": {}
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw04-rows",
+      "name": "Export rows",
+      "notes": "PW Postgres.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [464, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select * from pw.export_rows($1::uuid);",
+        "options": { "queryReplacement": "={{ [$json.invoice_id] }}" }
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw04-csv",
+      "name": "Build CSV",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [688, 0],
+      "parameters": {
+        "jsCode": "// One CSV per invoice. Text cells that start like a spreadsheet formula get a leading ' so they stay text.\n// Numbers are written plainly with a dot (no thousands separator), so negative amounts stay numbers.\nconst rows = $input.all().map(i => i.json);\nconst byInvoice = {};\nfor (const r of rows) (byInvoice[r.invoice_id] = byInvoice[r.invoice_id] || []).push(r);\nconst COLS = ['invoice_number', 'invoice_date', 'supplier', 'currency', 'line_no', 'kind', 'supplier_code', 'product_code',\n              'description', 'quantity', 'unit', 'unit_price', 'price_per', 'line_total', 'price_status', 'subtotal', 'tax_total', 'total'];\nconst NUMERIC = new Set(['line_no', 'quantity', 'unit_price', 'price_per', 'line_total', 'subtotal', 'tax_total', 'total']);\nconst cell = (col, v) => {\n  if (v === null || v === undefined || v === '') return '';\n  if (NUMERIC.has(col)) { const n = Number(v); return Number.isFinite(n) ? String(n) : ''; }\n  let s = col === 'invoice_date' ? String(v).slice(0, 10) : String(v);\n  if (/^[=+\\-@\\t\\r]/.test(s)) s = \"'\" + s;\n  return /[\",\\r\\n]/.test(s) ? '\"' + s.replace(/\"/g, '\"\"') + '\"' : s;\n};\nconst out = [];\nfor (const [id, lines] of Object.entries(byInvoice)) {\n  const csv = [COLS.join(',')].concat(lines.map(r => COLS.map(c => cell(c, r[c])).join(','))).join('\\r\\n') + '\\r\\n';\n  const first = lines[0];\n  const safeNo = String(first.invoice_number || 'no-number').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60);\n  const now = new Date();\n  const path = 'csv/' + now.getUTCFullYear() + '/' + String(now.getUTCMonth() + 1).padStart(2, '0') + '/' + safeNo + '_' + id + '.csv';\n  const binary = await this.helpers.prepareBinaryData(Buffer.from(csv, 'utf8'), safeNo + '.csv', 'text/csv');\n  out.push({ json: { invoice_id: id, storage_path: path, lines: lines.length }, binary: { file: binary } });\n}\nreturn out;\n"
+      }
+    },
+    {
+      "id": "pw04-upload",
+      "name": "Store CSV",
+      "notes": "PW Supabase Storage. Private bucket pw-exports.",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "position": [912, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://YOUR_PROJECT.supabase.co/storage/v1/object/pw-exports/{{ $json.storage_path }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "text/csv" },
+            { "name": "x-upsert", "value": "true" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "file",
+        "options": { "timeout": 60000 }
+      },
+      "credentials": { "httpHeaderAuth": { "name": "PW Supabase Storage" } }
+    },
+    {
+      "id": "pw04-markexp",
+      "name": "Mark exported",
+      "notes": "PW Postgres. Records the export once and sets status exported.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1120, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select pw.mark_exported($1::uuid, $2, $3) as result;",
+        "options": { "queryReplacement": "={{ [$('Build CSV').item.json.invoice_id, $('Build CSV').item.json.storage_path, String($execution.id)] }}" }
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw04-claimmail",
+      "name": "Claim emails",
+      "notes": "PW Postgres. Approved emails only; each is set to sending before it goes out.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "position": [240, 240],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select * from pw.claim_outbound();",
+        "options": {}
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw04-redirect",
+      "name": "Apply demo redirect",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [464, 240],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Demo safety: while redirect_outbound_to is set, every email goes to that address instead of the supplier.\nconst r = $json.redirect_to && $json.redirect_to !== 'null' ? String($json.redirect_to) : '';\nconst sendTo = r || $json.to_addr;\nconst body = r ? '[Demo copy. In production this email would go to ' + $json.to_addr + ']\\n\\n' + $json.body : $json.body;\nreturn { json: { message_id: $json.message_id, send_to: sendTo, subject: $json.subject, body } };"
+      }
+    },
+    {
+      "id": "pw04-send",
+      "name": "Send email",
+      "notes": "SMTP credential of the sending mailbox.",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [688, 240],
+      "parameters": {
+        "fromEmail": "you@example.com",
+        "toEmail": "={{ $json.send_to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.body }}",
+        "options": { "appendAttribution": false }
+      },
+      "credentials": { "smtp": { "name": "SMTP account" } }
+    },
+    {
+      "id": "pw04-marksent",
+      "name": "Mark sent",
+      "notes": "PW Postgres.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [912, 240],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select pw.mark_sent($1::uuid, $2, $3) as result;",
+        "options": { "queryReplacement": "={{ [$('Apply demo redirect').item.json.message_id, $('Apply demo redirect').item.json.send_to, String($execution.id)] }}" }
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    }
+  ],
+  "connections": {
+    "Every minute": {
+      "main": [[
+        { "node": "Claim exports", "type": "main", "index": 0 },
+        { "node": "Claim emails", "type": "main", "index": 0 }
+      ]]
+    },
+    "Run by hand": {
+      "main": [[
+        { "node": "Claim exports", "type": "main", "index": 0 },
+        { "node": "Claim emails", "type": "main", "index": 0 }
+      ]]
+    },
+    "Claim exports": { "main": [[{ "node": "Export rows", "type": "main", "index": 0 }]] },
+    "Export rows": { "main": [[{ "node": "Build CSV", "type": "main", "index": 0 }]] },
+    "Build CSV": { "main": [[{ "node": "Store CSV", "type": "main", "index": 0 }]] },
+    "Store CSV": { "main": [[{ "node": "Mark exported", "type": "main", "index": 0 }]] },
+    "Claim emails": { "main": [[{ "node": "Apply demo redirect", "type": "main", "index": 0 }]] },
+    "Apply demo redirect": { "main": [[{ "node": "Send email", "type": "main", "index": 0 }]] },
+    "Send email": { "main": [[{ "node": "Mark sent", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "binaryMode": "separate",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none"
+  },
+  "pinData": {},
+  "tags": []
+}

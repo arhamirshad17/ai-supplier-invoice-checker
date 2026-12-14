@@ -1,0 +1,231 @@
+{
+  "name": "PW-02 Read",
+  "nodes": [
+    {
+      "id": "pw02-called",
+      "name": "Called by PW-01",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [0, 0],
+      "parameters": { "inputSource": "passthrough" }
+    },
+    {
+      "id": "pw02-manual",
+      "name": "Run by hand",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 224],
+      "parameters": {}
+    },
+    {
+      "id": "pw02-next",
+      "name": "Next received invoice",
+      "notes": "PW Postgres. For testing: picks the oldest invoice waiting to be read.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [224, 224],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select id as invoice_id from pw.invoices where status = 'received' order by created_at limit 1;",
+        "options": {}
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw02-claim",
+      "name": "Claim invoice",
+      "notes": "PW Postgres. Locks the invoice and logs this execution's id, so a failure can be traced to the invoice. Returns nothing if it is not in status received or is already being read.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [448, 112],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with c as (\n  update pw.invoices i\n     set locked_at = now(), attempts = i.attempts + 1\n    from pw.documents d\n   where i.id = $1::uuid and d.id = i.document_id and i.status = 'received'\n     and (i.locked_at is null or i.locked_at < now() - interval '10 minutes')\n  returning i.id as invoice_id, i.document_id, d.storage_path, i.attempts),\ne as (\n  insert into pw.events (invoice_id, workflow, step, detail, n8n_execution_id)\n  select invoice_id, 'PW-02', 'claimed', jsonb_build_object('attempt', attempts), $2 from c)\nselect c.*,\n       (select (value #>> '{}')::int from pw.settings where key = 'max_lines') as max_lines,\n       (select value #>> '{}' from pw.settings where key = 'model') as model\n  from c;\n",
+        "options": { "queryReplacement": "={{ [$json.invoice_id, String($execution.id)] }}" }
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw02-download",
+      "name": "Download PDF",
+      "notes": "PW Supabase Storage.",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "position": [672, 112],
+      "parameters": {
+        "url": "=https://YOUR_PROJECT.supabase.co/storage/v1/object/authenticated/pw-invoices/{{ $json.storage_path }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "response": { "response": { "responseFormat": "file" } },
+          "timeout": 60000
+        }
+      },
+      "credentials": { "httpHeaderAuth": { "name": "PW Supabase Storage" } }
+    },
+    {
+      "id": "pw02-build",
+      "name": "Build request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, 112],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Builds the Gemini Reader request for the claimed invoice and keeps the PDF for text extraction.\nconst claim = $json;\nconst MODEL = claim.model || 'gemini-3.5-flash-lite';\nconst PROMPT = [\n  'Read this supplier invoice and return its header and every line.',\n  'Copy values exactly as printed. Do not calculate, correct or guess anything.',\n  'Amounts are plain numbers with a dot as the decimal separator, for example 1187.50 for \"1.187,50\".',\n  'Dates are YYYY-MM-DD. \"09.12.2026\" means 9 December 2026.',\n  'Quantities follow the same number format as the amounts: in a document that writes amounts like 1.187,50, a quantity printed 1.000 means one thousand.',\n  'price_per is the quantity a price applies to: 100 for \"390.00 per 100\", otherwise 1.',\n  'kind is item for goods, charge for freight or fees, discount for reductions, note for text-only lines.',\n  'Use null for anything the invoice does not show.'\n].join(' ');\n\nconst num = { type: ['number', 'null'] };\nconst str = { type: ['string', 'null'] };\nconst SCHEMA = {\n  type: 'object',\n  properties: {\n    document_type: { type: 'string', enum: ['invoice', 'credit_note', 'statement', 'other'] },\n    multiple_invoices: { type: 'boolean' },\n    supplier_name: str,\n    invoice_number: str,\n    invoice_date: { type: ['string', 'null'], description: 'YYYY-MM-DD' },\n    currency: { type: ['string', 'null'], description: 'ISO 4217 code, for example EUR' },\n    bank_account: str,\n    subtotal: num,\n    tax_total: num,\n    total: num,\n    lines: {\n      type: 'array',\n      items: {\n        type: 'object',\n        properties: {\n          line_no: { type: 'integer' },\n          kind: { type: 'string', enum: ['item', 'charge', 'discount', 'note'] },\n          supplier_code: str,\n          description: str,\n          quantity: num,\n          unit: str,\n          unit_price: num,\n          price_per: num,\n          line_total: num\n        },\n        required: ['line_no', 'kind', 'supplier_code', 'description', 'quantity', 'unit', 'unit_price', 'price_per', 'line_total']\n      }\n    }\n  },\n  required: ['document_type', 'multiple_invoices', 'supplier_name', 'invoice_number', 'invoice_date',\n             'currency', 'bank_account', 'subtotal', 'tax_total', 'total', 'lines']\n};\n\nconst buf = await this.helpers.getBinaryDataBuffer($itemIndex, 'data');\nif (buf.slice(0, 5).toString('latin1') !== '%PDF-') throw new Error('Stored file is not a PDF: ' + claim.storage_path);\nreturn {\n  json: { ...claim, request: {\n    model: MODEL,\n    input: [\n      { type: 'document', mime_type: 'application/pdf', data: buf.toString('base64') },\n      { type: 'text', text: PROMPT }\n    ],\n    response_format: { type: 'text', mime_type: 'application/json', schema: SCHEMA },\n    store: false\n  } },\n  binary: { data: $input.item.binary.data }\n};\n"
+      }
+    },
+    {
+      "id": "pw02-text",
+      "name": "PDF text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [1104, 112],
+      "parameters": { "operation": "pdf", "options": {} }
+    },
+    {
+      "id": "pw02-reader",
+      "name": "Gemini Reader",
+      "notes": "Gemini credential (Header Auth, x-goog-api-key).",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "position": [1328, 112],
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/interactions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Build request').item.json.request) }}",
+        "options": {
+          "batching": { "batch": { "batchSize": 1, "batchInterval": 5000 } },
+          "timeout": 120000
+        }
+      },
+      "credentials": { "httpHeaderAuth": { "name": "Gemini API" } }
+    },
+    {
+      "id": "pw02-validate",
+      "name": "Validate and source check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "onError": "continueErrorOutput",
+      "position": [1552, 112],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Checks and cleans the Reader's answer, runs the source check and decides the next status.\n// No AI here: plain rules. The result is one JSON payload saved in a single SQL statement.\nconst claim = $('Claim invoice').item.json;\nconst pdf = $('PDF text').item.json;\nconst resp = $json;\nconst pdfText = String(pdf.text || '');\nconst hasText = pdfText.replace(/\\s/g, '').length >= 20;\nconst maxLines = Number(claim.max_lines || 200);\nconst flags = [];\nconst flag = (check, message, severity = 'review') => flags.push({ check, severity, message });\n\nconst steps = Array.isArray(resp.steps) ? resp.steps : [];\nconst outStep = steps.filter(s => s.type === 'model_output').pop();\nconst textPart = outStep && (outStep.content || []).find(c => c.type === 'text');\nif (!textPart) throw new Error('Reader returned no model_output text');\nlet got;\ntry { got = JSON.parse(textPart.text.trim().replace(/^```(?:json)?\\s*/i, '').replace(/```\\s*$/, '')); }\ncatch (e) { throw new Error('Reader returned text that is not valid JSON'); }\n\nconst n = v => { if (v === null || v === undefined || v === '') return null; const x = Number(v); return Number.isFinite(x) ? x : null; };\nconst s = (v, max) => { if (v === null || v === undefined) return null; const t = String(v).trim().slice(0, max); return t === '' ? null : t; };\n\nlet date = s(got.invoice_date, 10);\nif (date && (!/^\\d{4}-\\d{2}-\\d{2}$/.test(date) || Number.isNaN(Date.parse(date + 'T00:00:00Z')))) {\n  flag('source', 'Invoice date could not be read: ' + String(got.invoice_date).slice(0, 40)); date = null;\n}\nlet cur = s(got.currency, 10);\ncur = cur ? cur.toUpperCase() : null;\nif (cur && !/^[A-Z]{3}$/.test(cur)) { flag('source', 'Currency could not be read: ' + cur); cur = null; }\nconst docType = ['invoice', 'credit_note', 'statement', 'other'].includes(got.document_type) ? got.document_type : 'other';\nlet lines = Array.isArray(got.lines) ? got.lines : [];\n\nlet status = 'read';\nif (docType === 'other') {\n  status = 'not_an_invoice'; lines = [];\n} else {\n  if (docType !== 'invoice') { flag('document', 'The document is a ' + docType.replace('_', ' ') + ', not an invoice'); status = 'needs_review'; }\n  if (got.multiple_invoices === true) { flag('document', 'The file holds more than one invoice'); status = 'needs_review'; }\n  if (!hasText) { flag('source', 'The PDF has no text layer (scanned), so values cannot be checked against it'); status = 'needs_review'; }\n  if (lines.length > maxLines) { flag('size', 'The invoice has ' + lines.length + ' lines, above the limit of ' + maxLines); status = 'needs_review'; lines = []; }\n  if (lines.length === 0 && status === 'read') { flag('document', 'No invoice lines were read'); status = 'needs_review'; }\n}\n\nconst kinds = ['item', 'charge', 'discount', 'note'];\nconst rows = lines.map((l, idx) => {\n  const per = n(l.price_per);\n  return {\n    line_no: idx + 1,\n    kind: kinds.includes(l.kind) ? l.kind : 'note',\n    supplier_code: s(l.supplier_code, 100),\n    description: s(l.description, 500),\n    quantity: n(l.quantity),\n    unit: s(l.unit, 20),\n    price_per: per !== null && per > 0 ? per : 1,\n    unit_price: n(l.unit_price),\n    line_total: n(l.line_total)\n  };\n});\n\n// Source check: every number read must appear in the PDF text in a common printed form.\nconst forms = v => {\n  const neg = v < 0 ? '-' : '';\n  const a = Math.abs(v);\n  const [i, d] = a.toFixed(2).split('.');\n  const g = sep => i.replace(/\\B(?=(\\d{3})+(?!\\d))/g, sep);\n  const f = [String(v), neg + a.toFixed(2), neg + g(',') + '.' + d, neg + g('.') + ',' + d, neg + g(' ') + ',' + d, neg + i + ',' + d, String(v).replace('.', ',')];\n  // Whole numbers may be printed with thousands separators and no decimals (5,000 or 1.000).\n  if (Number.isInteger(v)) f.push(neg + g(','), neg + g('.'), neg + g(' '));\n  return f;\n};\nconst inPdf = v => v === null || forms(v).some(f => pdfText.includes(f));\nif (hasText && status !== 'not_an_invoice') {\n  for (const [label, v] of [['Subtotal', n(got.subtotal)], ['Tax', n(got.tax_total)], ['Total', n(got.total)]]) {\n    if (!inPdf(v)) flag('source', label + ' ' + v + ' was not found in the PDF text');\n  }\n  for (const r of rows) {\n    for (const [label, v] of [['quantity', r.quantity], ['unit price', r.unit_price], ['line total', r.line_total]]) {\n      if (!inPdf(v)) flag('source', 'Line ' + r.line_no + ': ' + label + ' ' + v + ' was not found in the PDF text');\n    }\n  }\n}\n\nconst payload = {\n  invoice_id: claim.invoice_id, document_id: claim.document_id, status, document_type: docType,\n  invoice_number: s(got.invoice_number, 100), invoice_date: date, currency: cur,\n  supplier_name: s(got.supplier_name, 200),\n  bank_account: s(got.bank_account, 100),   // fingerprinted by the database, never stored as text\n  subtotal: n(got.subtotal), tax_total: n(got.tax_total), total: n(got.total),\n  pages: n(pdf.numpages), has_text: hasText,\n  model: resp.model || null,\n  tokens_in: resp.usage ? resp.usage.total_input_tokens : null,\n  tokens_out: resp.usage ? resp.usage.total_output_tokens : null,\n  lines: status === 'not_an_invoice' ? [] : rows,\n  flags\n};\nreturn { json: { payload_json: JSON.stringify(payload), status, lines: payload.lines.length, flags: flags.length } };\n"
+      }
+    },
+    {
+      "id": "pw02-save",
+      "name": "Save reading",
+      "notes": "PW Postgres. Header, lines, flags and event in one statement: all or nothing.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1760, 112],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with p as (select $1::jsonb as j),\ninv as (\n  update pw.invoices i set\n    status         = p.j->>'status',\n    document_type  = p.j->>'document_type',\n    invoice_number = p.j->>'invoice_number',\n    supplier_name_read = p.j->>'supplier_name',\n    invoice_date   = (p.j->>'invoice_date')::date,\n    currency       = p.j->>'currency',\n    subtotal       = (p.j->>'subtotal')::numeric,\n    tax_total      = (p.j->>'tax_total')::numeric,\n    total          = (p.j->>'total')::numeric,\n    bank_hash      = (select f.hash  from pw.bank_fingerprint(p.j->>'bank_account') f),\n    bank_last4     = (select f.last4 from pw.bank_fingerprint(p.j->>'bank_account') f),\n    attempts       = 0,\n    next_retry_at  = null,\n    locked_at      = null,\n    last_error     = null\n  from p\n  where i.id = (p.j->>'invoice_id')::uuid and i.status = 'received'\n  returning i.id),\nln as (\n  insert into pw.invoice_lines (invoice_id, line_no, kind, supplier_code, description, quantity, unit, price_per, unit_price, line_total)\n  select inv.id, r.line_no, r.kind, r.supplier_code, r.description, r.quantity,\n         upper(nullif(trim(r.unit), '')), r.price_per, r.unit_price, r.line_total\n    from inv, p, jsonb_to_recordset(p.j->'lines') as r(line_no int, kind text, supplier_code text, description text,\n         quantity numeric, unit text, price_per numeric, unit_price numeric, line_total numeric)\n  returning id),\nfl as (\n  insert into pw.flags (invoice_id, check_name, severity, message)\n  select inv.id, f->>'check', f->>'severity', f->>'message'\n    from inv, p, jsonb_array_elements(p.j->'flags') f\n  returning id),\ndoc as (\n  update pw.documents d set pages = (p.j->>'pages')::int, has_text = (p.j->>'has_text')::boolean\n    from p, inv\n   where d.id = (p.j->>'document_id')::uuid\n  returning d.id),\nev as (\n  insert into pw.events (invoice_id, workflow, step, detail, n8n_execution_id, tokens_in, tokens_out)\n  select inv.id, 'PW-02', 'read',\n         jsonb_build_object('status', p.j->>'status', 'lines', jsonb_array_length(p.j->'lines'),\n                            'flags', jsonb_array_length(p.j->'flags'), 'model', p.j->>'model'),\n         $2, (p.j->>'tokens_in')::int, (p.j->>'tokens_out')::int\n    from inv, p\n  returning id)\nselect (select id from inv) as invoice_id,\n       (select count(*) from ln) as lines_saved,\n       (select count(*) from fl) as flags_saved,\n       (select count(*) from doc) as document_updated,\n       case when exists (select 1 from inv) then (select j->>'status' from p) else 'not saved: invoice was not in status received' end as result;\n",
+        "options": { "queryReplacement": "={{ [$json.payload_json, String($execution.id)] }}" }
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw02-call03",
+      "name": "Check it (PW-03)",
+      "notes": "Runs PW-03 once per invoice, one after another. After import, point this at your PW-03 workflow.",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "onError": "continueRegularOutput",
+      "position": [1980, 100],
+      "parameters": {
+        "options": { "waitForSubWorkflow": true },
+        "source": "database",
+        "workflowId": { "__rl": true, "mode": "id", "value": "EmLUWcUjy4e8Eq3A" },
+        "mode": "each"
+      }
+    },
+    {
+      "id": "pw02-failed",
+      "name": "Record failed reading",
+      "notes": "PW Postgres. A failure on one invoice is counted on that invoice only; the others carry on.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1552, 400],
+      "parameters": {
+        "operation": "executeQuery",
+        "options": {
+          "queryReplacement": "={{ [ $('Claim invoice').item.json.invoice_id, 'PW-02: ' + String(($json.error && ($json.error.message || $json.error)) || 'unknown error').slice(0, 400), String($execution.id) ] }}"
+        },
+        "query": "select pw.record_item_error($1::uuid, 'PW-02 Read', $2, $3) as r,\n       (select value #>> '{}' from pw.settings where key = 'alert_to') as alert_to;"
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw02-alert",
+      "name": "Alert needed?",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 400],
+      "parameters": {
+        "jsCode": "// Alert only for invoices that have now stopped for good.\nconst out = [];\nfor (const it of $input.all()) {\n  let r = it.json.r;\n  if (typeof r === 'string') r = JSON.parse(r);\n  if (!r || !r.alert) continue;\n  out.push({ json: { to: it.json.alert_to,\n    subject: 'Invoice Checker alert: invoice ' + (r.invoice_number || 'not yet read') + ' stopped',\n    body: ['Invoice ' + (r.label || r.invoice_id) + ' has stopped after ' + r.attempts + ' attempts.',\n           'Step: reading. Last error: ' + r.message, '',\n           'Open it on the review page and choose Try again once the cause is fixed, or Reject.'].join('\\n') } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "pw02-send",
+      "name": "Send alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1980, 400],
+      "parameters": {
+        "emailFormat": "text",
+        "fromEmail": "you@example.com",
+        "options": { "appendAttribution": false },
+        "subject": "={{ $json.subject }}",
+        "text": "={{ $json.body }}",
+        "toEmail": "={{ $json.to }}"
+      },
+      "credentials": { "smtp": { "name": "SMTP account" } }
+    }
+  ],
+  "connections": {
+    "Called by PW-01": { "main": [[{ "node": "Claim invoice", "type": "main", "index": 0 }]] },
+    "Run by hand": { "main": [[{ "node": "Next received invoice", "type": "main", "index": 0 }]] },
+    "Next received invoice": { "main": [[{ "node": "Claim invoice", "type": "main", "index": 0 }]] },
+    "Claim invoice": { "main": [[{ "node": "Download PDF", "type": "main", "index": 0 }]] },
+    "Download PDF": {
+      "main": [
+        [{ "node": "Build request", "type": "main", "index": 0 }],
+        [{ "node": "Record failed reading", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build request": { "main": [[{ "node": "PDF text", "type": "main", "index": 0 }]] },
+    "PDF text": { "main": [[{ "node": "Gemini Reader", "type": "main", "index": 0 }]] },
+    "Gemini Reader": {
+      "main": [
+        [{ "node": "Validate and source check", "type": "main", "index": 0 }],
+        [{ "node": "Record failed reading", "type": "main", "index": 0 }]
+      ]
+    },
+    "Validate and source check": {
+      "main": [
+        [{ "node": "Save reading", "type": "main", "index": 0 }],
+        [{ "node": "Record failed reading", "type": "main", "index": 0 }]
+      ]
+    },
+    "Save reading": { "main": [[{ "node": "Check it (PW-03)", "type": "main", "index": 0 }]] },
+    "Record failed reading": { "main": [[{ "node": "Alert needed?", "type": "main", "index": 0 }]] },
+    "Alert needed?": { "main": [[{ "node": "Send alert", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "saveManualExecutions": true, "binaryMode": "separate" },
+  "pinData": {},
+  "tags": []
+}

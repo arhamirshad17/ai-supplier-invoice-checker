@@ -1,0 +1,228 @@
+{
+  "name": "PW-01 Intake",
+  "nodes": [
+    {
+      "id": "pw01-imap",
+      "name": "Invoice mail",
+      "notes": "Demo only: picks up unread mail with PW invoice in the subject. For a client, use [\"UNSEEN\"] on a dedicated invoices mailbox.",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [0, 208],
+      "parameters": {
+        "format": "resolved",
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\", [\"SUBJECT\", \"PW invoice\"]]"
+        }
+      },
+      "credentials": { "imap": { "name": "IMAP account" } }
+    },
+    {
+      "id": "pw01-read",
+      "name": "Read email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [224, 208],
+      "parameters": {
+        "jsCode": "// One item per real PDF attachment. Anything else becomes a 'skipped' item so it is logged, not lost.\nconst MAX_BYTES = 10 * 1024 * 1024;\nconst out = [];\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const j = items[i].json;\n  const bin = items[i].binary || {};\n  const sender = j.from && j.from.value && j.from.value[0] ? String(j.from.value[0].address || '').toLowerCase() : '';\n  const base = {\n    message_id: j.messageId || ('no-message-id:' + (j.attributes ? j.attributes.uid : '') + ':' + (j.date || '')),\n    from_addr: sender,\n    subject: String(j.subject || '').slice(0, 500),\n    received_at: j.date || new Date().toISOString(),\n    body_text: String(j.text || '').slice(0, 20000)\n  };\n  let found = 0;\n  for (const key of Object.keys(bin)) {\n    const meta = bin[key];\n    const name = String(meta.fileName || key);\n    const looksPdf = String(meta.mimeType || '').toLowerCase().includes('pdf') || name.toLowerCase().endsWith('.pdf');\n    if (!looksPdf) continue;\n    const buf = await this.helpers.getBinaryDataBuffer(i, key);\n    if (buf.length > MAX_BYTES) { out.push({ json: { ...base, has_pdf: false, note: name + ' is larger than 10 MB' }, pairedItem: { item: i } }); continue; }\n    if (buf.slice(0, 5).toString('latin1') !== '%PDF-') { out.push({ json: { ...base, has_pdf: false, note: name + ' is named PDF but is not a PDF file' }, pairedItem: { item: i } }); continue; }\n    found++;\n    out.push({ json: { ...base, has_pdf: true, file_name: name, bytes: buf.length }, binary: { file: meta }, pairedItem: { item: i } });\n  }\n  if (found === 0 && !out.some(o => o.json.message_id === base.message_id)) {\n    out.push({ json: { ...base, has_pdf: false, note: 'No PDF attachment' }, pairedItem: { item: i } });\n  }\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "pw01-haspdf",
+      "name": "Has PDF?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [448, 208],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-haspdf",
+              "leftValue": "={{ $json.has_pdf }}",
+              "operator": { "operation": "true", "singleValue": true, "type": "boolean" },
+              "rightValue": true
+            }
+          ],
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 }
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "pw01-logskip",
+      "name": "Log skipped email or file",
+      "notes": "PW Postgres. Saves the email and records why nothing was read from it.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [672, 432],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with m_ins as (\n  insert into pw.messages (message_id, from_addr, subject, received_at, body_text)\n  values ($1, nullif($2, ''), $3, $4::timestamptz, $5)\n  on conflict (message_id) do nothing returning id),\nm as (select id from m_ins\n      union all select id from pw.messages where message_id = $1 and not exists (select 1 from m_ins))\ninsert into pw.events (workflow, step, level, detail, n8n_execution_id)\nselect 'PW-01', 'skipped', 'warn',\n       jsonb_build_object('message', (select id from m), 'from', nullif($2, ''), 'subject', $3, 'reason', $6), $7\nreturning id as event_id;",
+        "options": {
+          "queryReplacement": "={{ [$json.message_id, $json.from_addr, $json.subject, $json.received_at, $json.body_text, $json.note, String($execution.id)] }}"
+        }
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw01-hash",
+      "name": "Fingerprint",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [672, 128],
+      "parameters": {
+        "binaryData": true,
+        "binaryPropertyName": "file",
+        "type": "SHA256",
+        "dataPropertyName": "sha256"
+      }
+    },
+    {
+      "id": "pw01-save",
+      "name": "Save message and document",
+      "notes": "PW Postgres. Same email or same file again is recognised here.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [880, 128],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with m_ins as (\n  insert into pw.messages (message_id, from_addr, subject, received_at, body_text)\n  values ($1, nullif($2, ''), $3, $4::timestamptz, $5)\n  on conflict (message_id) do nothing returning id),\nm as (select id from m_ins\n      union all select id from pw.messages where message_id = $1 and not exists (select 1 from m_ins)),\nd_ins as (\n  insert into pw.documents (message_id, file_name, sha256, bytes)\n  select m.id, $6, $7, $8::int from m\n  on conflict (sha256) do nothing returning id, storage_path),\nd as (select id, storage_path from d_ins\n      union all select id, storage_path from pw.documents where sha256 = $7 and not exists (select 1 from d_ins))\nselect (select id from m) as message_uuid,\n       d.id as document_id,\n       d.storage_path,\n       exists (select 1 from pw.invoices i where i.document_id = d.id) as has_invoice\n  from d;",
+        "options": {
+          "queryReplacement": "={{ [$json.message_id, $json.from_addr, $json.subject, $json.received_at, $json.body_text, $json.file_name, $json.sha256, $json.bytes] }}"
+        }
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw01-known",
+      "name": "Already have this file?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1104, 128],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-known",
+              "leftValue": "={{ $json.has_invoice }}",
+              "operator": { "operation": "true", "singleValue": true, "type": "boolean" },
+              "rightValue": true
+            }
+          ],
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 }
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "pw01-logrepeat",
+      "name": "Log repeat file",
+      "notes": "PW Postgres. The file already has an invoice: nothing new is created.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1328, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into pw.events (invoice_id, workflow, step, level, detail, n8n_execution_id)\nvalues ((select id from pw.invoices where document_id = $1::uuid order by created_at limit 1),\n        'PW-01', 'repeat_file', 'info',\n        jsonb_build_object('file', $2, 'sha256', $3, 'from', nullif($4, ''), 'subject', $5), $6)\nreturning invoice_id;",
+        "options": {
+          "queryReplacement": "={{ [$json.document_id, $('Fingerprint').item.json.file_name, $('Fingerprint').item.json.sha256, $('Fingerprint').item.json.from_addr, $('Fingerprint').item.json.subject, String($execution.id)] }}"
+        }
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw01-reattach",
+      "name": "Reattach PDF",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1328, 224],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// The Crypto and Postgres nodes keep only JSON; take the PDF back from Read email.\nconst f = $('Fingerprint').item.json;\nconst now = new Date();\nconst path = $json.storage_path || ('invoices/' + now.getUTCFullYear() + '/' + String(now.getUTCMonth() + 1).padStart(2, '0') + '/' + f.sha256 + '.pdf');\nreturn {\n  json: { ...$json, storage_path: path, sha256: f.sha256, file_name: f.file_name, from_addr: f.from_addr },\n  binary: $('Read email').item.binary\n};"
+      }
+    },
+    {
+      "id": "pw01-store",
+      "name": "Store PDF",
+      "notes": "PW Supabase Storage. Upsert is safe: the path is the file's fingerprint, so a retry writes the same bytes.",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "position": [1552, 224],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://YOUR_PROJECT.supabase.co/storage/v1/object/pw-invoices/{{ $json.storage_path }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/pdf" },
+            { "name": "x-upsert", "value": "true" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "file",
+        "options": { "timeout": 60000 }
+      },
+      "credentials": { "httpHeaderAuth": { "name": "PW Supabase Storage" } }
+    },
+    {
+      "id": "pw01-create",
+      "name": "Create invoice",
+      "notes": "PW Postgres. Creates the invoice in status received, then PW-02 reads it.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1760, 224],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "with doc as (\n  update pw.documents set storage_path = $2 where id = $1::uuid returning id, message_id),\ninv as (\n  insert into pw.invoices (message_id, document_id, status)\n  select message_id, id, 'received' from doc\n  where not exists (select 1 from pw.invoices where document_id = $1::uuid)\n  returning id),\nev as (\n  insert into pw.events (invoice_id, workflow, step, detail, n8n_execution_id)\n  select id, 'PW-01', 'received', jsonb_build_object('file', $3, 'sha256', $4, 'from', nullif($5, '')), $6 from inv)\nselect id as invoice_id, 'received' as status from inv;",
+        "options": {
+          "queryReplacement": "={{ [$('Reattach PDF').item.json.document_id, $('Reattach PDF').item.json.storage_path, $('Reattach PDF').item.json.file_name, $('Reattach PDF').item.json.sha256, $('Reattach PDF').item.json.from_addr, String($execution.id)] }}"
+        }
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw01-next",
+      "name": "Read it (PW-02)",
+      "notes": "Starts PW-02 Read for each new invoice, without waiting. After import, point this at your PW-02 workflow.",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [1980, 220],
+      "parameters": {
+        "options": { "waitForSubWorkflow": false },
+        "source": "database",
+        "workflowId": { "__rl": true, "mode": "id", "value": "F8iA4ATdZnoX6cZu" }
+      }
+    }
+  ],
+  "connections": {
+    "Invoice mail": { "main": [[{ "node": "Read email", "type": "main", "index": 0 }]] },
+    "Read email": { "main": [[{ "node": "Has PDF?", "type": "main", "index": 0 }]] },
+    "Has PDF?": {
+      "main": [
+        [{ "node": "Fingerprint", "type": "main", "index": 0 }],
+        [{ "node": "Log skipped email or file", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fingerprint": { "main": [[{ "node": "Save message and document", "type": "main", "index": 0 }]] },
+    "Save message and document": { "main": [[{ "node": "Already have this file?", "type": "main", "index": 0 }]] },
+    "Already have this file?": {
+      "main": [
+        [{ "node": "Log repeat file", "type": "main", "index": 0 }],
+        [{ "node": "Reattach PDF", "type": "main", "index": 0 }]
+      ]
+    },
+    "Reattach PDF": { "main": [[{ "node": "Store PDF", "type": "main", "index": 0 }]] },
+    "Store PDF": { "main": [[{ "node": "Create invoice", "type": "main", "index": 0 }]] },
+    "Create invoice": { "main": [[{ "node": "Read it (PW-02)", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "saveManualExecutions": true, "binaryMode": "separate" },
+  "pinData": {},
+  "tags": []
+}

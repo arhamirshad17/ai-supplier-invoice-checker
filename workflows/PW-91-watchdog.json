@@ -1,0 +1,135 @@
+{
+  "name": "PW-91 Watchdog",
+  "nodes": [
+    {
+      "id": "pw91-sched",
+      "name": "Every 15 minutes",
+      "notes": "Only runs once the workflow is activated.",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 15 }] } }
+    },
+    {
+      "id": "pw91-manual",
+      "name": "Run by hand",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 224],
+      "parameters": {}
+    },
+    {
+      "id": "pw91-check",
+      "name": "Watchdog",
+      "notes": "PW Postgres. Unlocks work that stopped, finds retries that are due, stops stuck emails, and lists alerts.",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "position": [224, 112],
+      "parameters": {
+        "operation": "executeQuery",
+        "options": {},
+        "query": "select pw.watchdog() as r,\n       (select value #>> '{}' from pw.settings where key = 'alert_to') as alert_to;"
+      },
+      "credentials": { "postgres": { "name": "PW Postgres" } }
+    },
+    {
+      "id": "pw91-read",
+      "name": "Read again",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [448, 0],
+      "parameters": {
+        "jsCode": "let r = $input.first().json.r;\nif (typeof r === 'string') r = JSON.parse(r);\nreturn (r.retry_read || []).map(id => ({ json: { invoice_id: id } }));"
+      }
+    },
+    {
+      "id": "pw91-check-again",
+      "name": "Check again",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [448, 160],
+      "parameters": {
+        "jsCode": "let r = $input.first().json.r;\nif (typeof r === 'string') r = JSON.parse(r);\nreturn (r.retry_check || []).map(id => ({ json: { invoice_id: id } }));"
+      }
+    },
+    {
+      "id": "pw91-alerts",
+      "name": "Alerts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [448, 320],
+      "parameters": {
+        "jsCode": "const row = $input.first().json;\nlet r = row.r;\nif (typeof r === 'string') r = JSON.parse(r);\nconst a = r.alerts || [];\nif (a.length === 0) return [];\nreturn [{ json: { to: row.alert_to, subject: 'Invoice Checker alert: ' + a.length + ' problem' + (a.length > 1 ? 's' : '') + ' found by the watchdog',\n  body: a.map(x => '- ' + x).join('\\n') + '\\n\\nInvoices waiting for a person: ' + r.waiting_for_a_person } }];"
+      }
+    },
+    {
+      "id": "pw91-run02",
+      "name": "Read it (PW-02)",
+      "notes": "One PW-02 run per invoice, so a failure is traced to that invoice. After import, point this at your PW-02 workflow.",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [672, 0],
+      "parameters": {
+        "mode": "each",
+        "options": { "waitForSubWorkflow": false },
+        "source": "database",
+        "workflowId": { "__rl": true, "mode": "id", "value": "F8iA4ATdZnoX6cZu" }
+      }
+    },
+    {
+      "id": "pw91-run03",
+      "name": "Check it (PW-03)",
+      "notes": "After import, point this at your PW-03 workflow.",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [672, 160],
+      "parameters": {
+        "mode": "each",
+        "options": { "waitForSubWorkflow": false },
+        "source": "database",
+        "workflowId": { "__rl": true, "mode": "id", "value": "EmLUWcUjy4e8Eq3A" }
+      }
+    },
+    {
+      "id": "pw91-send",
+      "name": "Send alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [672, 320],
+      "parameters": {
+        "emailFormat": "text",
+        "fromEmail": "you@example.com",
+        "options": { "appendAttribution": false },
+        "subject": "={{ $json.subject }}",
+        "text": "={{ $json.body }}",
+        "toEmail": "={{ $json.to }}"
+      },
+      "credentials": { "smtp": { "name": "SMTP account" } }
+    }
+  ],
+  "connections": {
+    "Every 15 minutes": { "main": [[{ "node": "Watchdog", "type": "main", "index": 0 }]] },
+    "Run by hand": { "main": [[{ "node": "Watchdog", "type": "main", "index": 0 }]] },
+    "Watchdog": {
+      "main": [[
+        { "node": "Read again", "type": "main", "index": 0 },
+        { "node": "Check again", "type": "main", "index": 0 },
+        { "node": "Alerts", "type": "main", "index": 0 }
+      ]]
+    },
+    "Read again": { "main": [[{ "node": "Read it (PW-02)", "type": "main", "index": 0 }]] },
+    "Check again": { "main": [[{ "node": "Check it (PW-03)", "type": "main", "index": 0 }]] },
+    "Alerts": { "main": [[{ "node": "Send alert", "type": "main", "index": 0 }]] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none"
+  },
+  "pinData": {},
+  "tags": []
+}
