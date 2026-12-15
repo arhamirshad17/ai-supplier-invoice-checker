@@ -6,8 +6,6 @@ Supplier invoices arrive by email as PDFs. Someone in accounts has to type them 
 
 This system does that work automatically. AI reads the invoice, plain rules check it, and a person only looks at the invoices that have a real problem.
 
-> 📸 *Screenshots and a demo video are in [`docs/screenshots`](docs/screenshots).*
-
 ---
 
 ## How it works
